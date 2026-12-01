@@ -93,8 +93,8 @@ import { useReaderStore } from '../stores/reader'
 import { computed } from 'vue'
 
 const themes = [
-  { v: 'light', label: '明亮', bg: '#fff', fg: '#1f2937' },
-  { v: 'sepia', label: '護眼', bg: '#fbf0d9', fg: '#5f4b32' },
+  { v: 'light', label: '明亮', bg: 'rgb(241, 241, 241)', fg: 'rgb(64, 64, 64)' },
+  { v: 'sepia', label: '護眼', bg: '#fbf0d9', fg: '#5f4b32' }, 
   { v: 'dark', label: '深色', bg: '#111827', fg: '#e5e7eb' }
 ] as const
 const fonts = [{ v: 'serif', label: '襯線' }, { v: 'sans', label: '黑體' }, { v: 'kai', label: '楷體' }] as const
