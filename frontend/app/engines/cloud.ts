@@ -1,100 +1,183 @@
 import type { SpeakHandlers, SpeakOptions, TTSEngine } from './types'
+import { buildTtsRequest, isTtsConfigSupported, renderBody, type TtsRequestConfig } from './ttsProviders'
+import { WebAudioPlayer, type GaplessAudioPlayer } from './webAudioPlayer'
+import { ConcurrencyPool } from '../utils/concurrencyPool'
+import { audioCache, buildAudioCacheKey, type AudioCacheStore } from '../utils/audioCache'
+import type { CloudProviderPreset } from '../types/reader'
+
+export { renderBody }
 
 export interface CloudTtsConfig {
+  /** 雲端 TTS 服務類型（未填預設 custom，向下相容） */
+  provider?: CloudProviderPreset
   /** TTS HTTP 端點的完整 URL，回傳音訊位元組（mp3/wav/ogg） */
   endpoint: string
-  /** 非空時以 `Authorization: Bearer <apiKey>` 送出 */
+  /** 非空時以 Authorization / Provider Key Header 送出 */
   apiKey: string
-  /** JSON 請求 body 範本，含 {{text}}、{{voice}}、{{rate}} 佔位符 */
+  /** JSON 請求 body 範本，含 {{text}}、{{voice}}、{{rate}}、{{pitch}} 佔位符 */
   bodyTemplate: string
   /** 額外標頭，JSON 物件字串，例如 {"x-api-key":"..."}（選填） */
   extraHeaders: string
+  openaiModel?: string
+  azureRegion?: string
+  elevenlabsModel?: string
 }
 
 export const defaultCloudConfig = (): CloudTtsConfig => ({
+  provider: 'custom',
   endpoint: '',
   apiKey: '',
   bodyTemplate: '{"input":{{text}},"voice":{{voice}}}',
-  extraHeaders: ''
+  extraHeaders: '',
+  openaiModel: 'gpt-4o-mini-tts',
+  azureRegion: 'eastasia',
+  elevenlabsModel: 'eleven_multilingual_v2'
 })
-
-/** 佔位符會被代換成 JSON 編碼後的值（字串會加引號並跳脫）。 */
-export function renderBody(template: string, vars: { text: string; voice: string; rate: number; pitch?: number }): string {
-  return template
-    .replace(/\{\{\s*text\s*\}\}/g, () => JSON.stringify(vars.text))
-    .replace(/\{\{\s*voice\s*\}\}/g, () => JSON.stringify(vars.voice))
-    .replace(/\{\{\s*rate\s*\}\}/g, () => String(vars.rate))
-    .replace(/\{\{\s*pitch\s*\}\}/g, () => String(vars.pitch ?? 0))
-}
 
 export interface CloudDeps {
   fetch: typeof fetch
   createAudio: () => HTMLAudioElement
   createObjectURL: (b: Blob) => string
   revokeObjectURL: (u: string) => void
+  /** 可選：Web Audio API 前瞻播放器（瀏覽器預設自動啟用） */
+  audioPlayer?: GaplessAudioPlayer
+  /** 可選：IndexedDB 持久化音訊快取（瀏覽器預設自動啟用） */
+  cacheStore?: AudioCacheStore
+  /** 最大並發 TTS 請求數，預設 3 */
+  maxConcurrency?: number
 }
 
 const browserDeps = (): CloudDeps => ({
   fetch: (...a) => fetch(...a),
   createAudio: () => new Audio(),
   createObjectURL: b => URL.createObjectURL(b),
-  revokeObjectURL: u => URL.revokeObjectURL(u)
+  revokeObjectURL: u => URL.revokeObjectURL(u),
+  audioPlayer: new WebAudioPlayer(),
+  cacheStore: audioCache,
+  maxConcurrency: 3
 })
 
 /**
- * 【前後端對接點 ③】雲端 TTS 引擎（對應後端 POST /api/v1/tts）
+ * 雲端 TTS 引擎（Phase 1 + Phase 2 升級版）
  *
- * 單句朗讀流程：
- *  1. useSpeechReader 呼叫 speak(文字, {voice, rate, pitchPct})
- *  2. fetchAudio：依 bodyTemplate 組出 JSON（代理模式為
- *     {"text":..,"voice":..,"rate":..,"pitch":..}）POST 給後端
- *  3. 後端用 edge-tts 合成，回傳 audio/mpeg 二進位
- *  4. 前端 res.blob() → URL.createObjectURL → <audio> 播放；播完觸發 onEnd 接下一句
- *
- * 延遲遮蔽：播放當句時 prefetch 下一句，結果存在 cache（Promise<Blob>），下一句直接命中。
- * 快取鍵 = 語音+語速+音調+文字，參數不同就不會誤用舊音訊；失敗不快取。
- * 取消機制：gen 世代號，每次 cancel/speak 遞增，過期的非同步回呼一律丟棄（避免重複朗讀）。
+ * 特性：
+ * - 多 Provider 支援：伺服器代理（Edge-TTS 多角色）/ OpenAI BYOK / Azure SSML BYOK / ElevenLabs BYOK / 自訂範本
+ * - 雙層快取：記憶體 LRU (Promise<Blob>) + IndexedDB 持久化快取（重聽與離線 0 API 消耗）
+ * - 並發合成池：預設 maxConcurrency = 3，避免預載多句時觸發速率限制
+ * - 無縫播放：優先使用 Web Audio API 前瞻排程（AudioContext + nextStartTime），不支援環境自動退回 <audio>
  */
 export class CloudEngine implements TTSEngine {
   readonly id = 'cloud' as const
   private audio: HTMLAudioElement | null = null
   private playing = false
   private gen = 0
-  /** 文字+語音 → 下載中/已完成的音訊 blob（小型 LRU：目前這句 + 預取的句子） */
-  private cache = new Map<string, Promise<Blob>>()
+  /** 記憶體內進行中／近期完成的請求快取 */
+  private memCache = new Map<string, Promise<{ blob: Blob; serverProsody: boolean }>>()
+  private pool: ConcurrencyPool
+  private pauseTimer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(private getConfig: () => CloudTtsConfig, private deps: CloudDeps = browserDeps()) {}
+  constructor(private getConfig: () => CloudTtsConfig, private deps: CloudDeps = browserDeps()) {
+    this.pool = new ConcurrencyPool(deps.maxConcurrency ?? 3)
+  }
 
-  isSupported() { return !!this.getConfig().endpoint }
+  private normalizeConfig(): TtsRequestConfig {
+    const raw = this.getConfig()
+    return {
+      provider: raw.provider ?? 'custom',
+      endpoint: raw.endpoint ?? '',
+      apiKey: raw.apiKey ?? '',
+      bodyTemplate: raw.bodyTemplate ?? '{"input":{{text}},"voice":{{voice}}}',
+      extraHeaders: raw.extraHeaders ?? '',
+      openaiModel: raw.openaiModel,
+      azureRegion: raw.azureRegion,
+      elevenlabsModel: raw.elevenlabsModel
+    }
+  }
+
+  isSupported() {
+    return isTtsConfigSupported(this.normalizeConfig())
+  }
 
   /** 為 true 時由伺服器在合成時套用語速/音調（Edge provider），playbackRate 維持 1。 */
   serverProsody = false
 
-  private key(text: string, o: SpeakOptions) { return `${o.voice}\u0000${o.rate}\u0000${o.pitchPct ?? 0}\u0000${text}` }
+  /** 告訴呼叫端目前是否由 Web Audio API 自行接管 pauseAfterMs 停頓排程 */
+  get handlesPauseInternally(): boolean {
+    return !!(this.deps.audioPlayer && this.deps.audioPlayer.isSupported())
+  }
 
-  private fetchAudio(text: string, o: SpeakOptions): Promise<Blob> {
-    const cfg = this.getConfig()
-    const k = this.key(text, o)
-    const hit = this.cache.get(k)
+  private cacheKey(cfg: TtsRequestConfig, text: string, o: SpeakOptions): string {
+    return buildAudioCacheKey({
+      provider: `${cfg.provider}:${cfg.openaiModel ?? ''}:${cfg.elevenlabsModel ?? ''}`,
+      voice: o.voice,
+      rate: o.rate,
+      pitchPct: o.pitchPct ?? 0,
+      emotion: o.emotion,
+      intensity: o.intensity,
+      text
+    })
+  }
+
+  private fetchAudio(text: string, o: SpeakOptions): Promise<{ blob: Blob; serverProsody: boolean }> {
+    const cfg = this.normalizeConfig()
+    const k = this.cacheKey(cfg, text, o)
+    const hit = this.memCache.get(k)
     if (hit) return hit
 
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`
-    if (cfg.extraHeaders.trim()) Object.assign(headers, JSON.parse(cfg.extraHeaders))
+    // 先同步建出請求，讓格式錯誤（如非法 extraHeaders JSON）即時在 Promise 鏈上拋出
+    const built = buildTtsRequest(
+      cfg,
+      {
+        text,
+        voice: o.voice,
+        rate: o.rate,
+        pitchPct: o.pitchPct ?? 0,
+        emotion: o.emotion,
+        intensity: o.intensity
+      },
+      this.serverProsody
+    )
 
-    const p = this.deps.fetch(cfg.endpoint, {
-      method: 'POST',
-      headers,
-      body: renderBody(cfg.bodyTemplate, { text, voice: o.voice, rate: o.rate, pitch: o.pitchPct ?? 0 })
-    }).then(async res => {
-      if (!res.ok) throw new Error(`TTS HTTP ${res.status}`)
-      const blob = await res.blob()
-      if (!blob.size) throw new Error('TTS returned empty audio')
-      return blob
-    })
-    p.catch(() => this.cache.delete(k)) // 失敗不快取
-    this.cache.set(k, p)
-    while (this.cache.size > 4) this.cache.delete(this.cache.keys().next().value!)
+    const doNetworkFetch = () =>
+      this.pool.run(async () => {
+        const res = await this.deps.fetch(built.url, {
+          method: 'POST',
+          headers: built.headers,
+          body: built.body
+        })
+        if (!res.ok) throw new Error(`TTS HTTP ${res.status}`)
+        const b = await res.blob()
+        if (!b.size) throw new Error('TTS returned empty audio')
+        return b
+      })
+
+    const p: Promise<{ blob: Blob; serverProsody: boolean }> = this.deps.cacheStore
+      ? (async () => {
+          // 1. 先查 IndexedDB 持久化快取（離線／重聽 0 API 消耗）
+          const stored = await this.deps.cacheStore!.get(k)
+          if (stored?.audioBlob && stored.audioBlob.size > 0) {
+            return { blob: stored.audioBlob, serverProsody: built.serverProsody || this.serverProsody }
+          }
+          // 2. 透過並發池（max = 3）向雲端 TTS 合成
+          const blob = await doNetworkFetch()
+          // 3. 寫入 IndexedDB 持久化快取
+          this.deps.cacheStore!.put({
+            id: k,
+            bookId: o.bookId ?? 'global',
+            segmentId: o.segmentId ?? '',
+            audioBlob: blob,
+            durationMs: 0,
+            sizeBytes: blob.size,
+            status: 'ready',
+            updatedAt: Date.now()
+          }).catch(() => {})
+          return { blob, serverProsody: built.serverProsody || this.serverProsody }
+        })()
+      : doNetworkFetch().then(blob => ({ blob, serverProsody: built.serverProsody || this.serverProsody }))
+
+    p.catch(() => this.memCache.delete(k)) // 失敗不快取
+    this.memCache.set(k, p)
+    while (this.memCache.size > 12) this.memCache.delete(this.memCache.keys().next().value!)
     return p
   }
 
@@ -102,39 +185,93 @@ export class CloudEngine implements TTSEngine {
     this.cancel()
     const myGen = ++this.gen
     this.playing = true
-    Promise.resolve().then(() => this.fetchAudio(text, opts)).then(blob => {
-      if (myGen !== this.gen) return
-      const url = this.deps.createObjectURL(blob)
-      const audio = this.audio ?? (this.audio = this.deps.createAudio())
-      const done = () => { audio.onended = audio.onerror = audio.onplaying = null; this.deps.revokeObjectURL(url) }
-      audio.src = url
-      audio.playbackRate = this.serverProsody ? 1 : opts.rate
-      ;(audio as any).preservesPitch = true
-      audio.onplaying = () => { h.onStart?.(); h.onActivity?.() }
-      audio.ontimeupdate = () => h.onActivity?.()
-      audio.onended = () => { if (myGen !== this.gen) return; done(); this.playing = false; h.onEnd() }
-      audio.onerror = () => { if (myGen !== this.gen) return; done(); this.playing = false; h.onError('audio playback failed') }
-      return audio.play()
-    }).catch(e => {
-      if (myGen !== this.gen) return
-      this.playing = false
-      h.onError(e?.message ?? String(e))
-    })
+
+    Promise.resolve()
+      .then(() => this.fetchAudio(text, opts))
+      .then(async ({ blob, serverProsody }) => {
+        if (myGen !== this.gen) return
+        const playbackRate = serverProsody ? 1 : opts.rate
+
+        // 優先使用 Web Audio API 前瞻排程（無縫拼接）
+        if (this.deps.audioPlayer && this.deps.audioPlayer.isSupported()) {
+          try {
+            await this.deps.audioPlayer.playBlob(
+              blob,
+              { playbackRate, pauseAfterMs: opts.pauseAfterMs ?? 0 },
+              {
+                onStart: () => { if (myGen === this.gen) h.onStart?.() },
+                onActivity: () => { if (myGen === this.gen) h.onActivity?.() },
+                onEnd: () => {
+                  if (myGen !== this.gen) return
+                  this.playing = false
+                  h.onEnd()
+                },
+                onError: (msg) => {
+                  if (myGen !== this.gen) return
+                  this.playing = false
+                  h.onError(msg)
+                }
+              }
+            )
+            return
+          } catch {
+            // 若解碼失敗（例如特殊編碼），退回原生 <audio> 標籤再試一次
+            if (myGen !== this.gen) return
+          }
+        }
+
+        // Fallback：<audio> 播放
+        const url = this.deps.createObjectURL(blob)
+        const audio = this.audio ?? (this.audio = this.deps.createAudio())
+        const done = () => {
+          audio.onended = audio.onerror = audio.onplaying = audio.ontimeupdate = null
+          this.deps.revokeObjectURL(url)
+        }
+        audio.src = url
+        audio.playbackRate = playbackRate
+        ;(audio as any).preservesPitch = true
+        audio.onplaying = () => { h.onStart?.(); h.onActivity?.() }
+        audio.ontimeupdate = () => h.onActivity?.()
+        audio.onended = () => {
+          if (myGen !== this.gen) return
+          done()
+          this.playing = false
+          h.onEnd()
+        }
+        audio.onerror = () => {
+          if (myGen !== this.gen) return
+          done()
+          this.playing = false
+          h.onError('audio playback failed')
+        }
+        return audio.play()
+      })
+      .catch(e => {
+        if (myGen !== this.gen) return
+        this.playing = false
+        h.onError(e?.message ?? String(e))
+      })
   }
 
   prefetch(text: string, opts: SpeakOptions) {
     if (!this.isSupported()) return
-    this.fetchAudio(text, opts).catch(() => {})
+    try {
+      this.fetchAudio(text, opts).catch(() => {})
+    } catch { /* ignore invalid config during background prefetch */ }
   }
 
   cancel() {
     this.gen++
     this.playing = false
+    if (this.pauseTimer) { clearTimeout(this.pauseTimer); this.pauseTimer = null }
+    this.deps.audioPlayer?.cancel()
     if (this.audio) {
       this.audio.onended = this.audio.onerror = this.audio.onplaying = this.audio.ontimeupdate = null
       this.audio.pause()
     }
   }
 
-  isActive() { return this.playing }
+  isActive() {
+    return this.playing || !!this.deps.audioPlayer?.isActive()
+  }
 }

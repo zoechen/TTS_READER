@@ -1,0 +1,17 @@
+{
+  "name": "AI 有聲書工作室 (TTS Reader)",
+  "short_name": "TTS Reader",
+  "description": "多角色情感有聲書與離線電子書語音閱讀器",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbf0d9",
+  "theme_color": "#5f4b32",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
