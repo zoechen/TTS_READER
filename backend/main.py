@@ -14,11 +14,27 @@ from urllib.parse import quote
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+
+from llm_director import (
+    CAST_RESPONSE_SCHEMA,
+    CAST_SYSTEM_PROMPT,
+    DIRECT_RESPONSE_SCHEMA,
+    DIRECT_SYSTEM_PROMPT,
+    EDGE_VOICE_CATALOG,
+    CastRequest,
+    DirectRequest,
+    build_direct_user_prompt,
+    call_gemini_json,
+    gemini_api_key,
+    gemini_default_model,
+    normalize_cast_result,
+    normalize_directed_result,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("acsm-service")
@@ -99,9 +115,18 @@ def ensure_adobe_activation(attempts: int | None = None, timeout: float | None =
     return False
 
 
+def acsm_enabled() -> bool:
+    """公開 SaaS 部署可設 ENABLE_ACSM=false 關閉伺服器端 DRM 解密端點。"""
+    return os.getenv("ENABLE_ACSM", "true").strip().lower() not in ("0", "false", "no")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global activation_state
+    if not acsm_enabled():
+        activation_state = "disabled"
+        yield
+        return
     activation_state = "pending"
     # 在工作執行緒中執行，這樣 Adobe 註冊期間 API（含 /health）仍可使用。
     task = asyncio.create_task(asyncio.to_thread(ensure_adobe_activation))
@@ -209,6 +234,8 @@ async def fulfill_acsm(
     adobe_id: str | None = Form(None),
     adobe_password: str | None = Form(None),
 ):
+    if not acsm_enabled():
+        raise err(404, "ERR_ACSM_DISABLED", "ACSM fulfillment is disabled on this server.")
     if not (file.filename or "").lower().endswith(".acsm"):
         raise err(400, "ERR_ACSM_MALFORMED", "Invalid file type. Only .acsm files are accepted.")
 
@@ -410,3 +437,97 @@ async def tts_proxy(req: TtsRequest):
         logger.error("TTS upstream %s: %s", up.status_code, up.text[:200])
         raise err(502, "ERR_TTS_UPSTREAM", f"TTS provider returned HTTP {up.status_code}.")
     return Response(up.content, media_type=up.headers.get("content-type", "audio/mpeg"))
+
+
+@app.get("/api/v1/tts/voices")
+def tts_voices():
+    """回傳內建多角色 Edge-TTS 語音池清單，供前端選角與自動配音使用。"""
+    return {"provider": tts_provider(), "voices": EDGE_VOICE_CATALOG}
+
+
+# ---------------------------------------------------------------------------
+# Gemini LLM 導演與自動選角（Phase 2：多角色有聲書）
+# 支援伺服器環境變數 GEMINI_API_KEY，或由前端 BYOK 帶入 X-Gemini-Api-Key 標頭（不落盤）
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/llm/config")
+def llm_config():
+    return {
+        "enabled": bool(gemini_api_key()),
+        "provider": "gemini",
+        "defaultModel": gemini_default_model(),
+    }
+
+
+@app.post("/api/v1/llm/direct")
+async def llm_direct(
+    req: DirectRequest,
+    x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+):
+    key = gemini_api_key(x_gemini_api_key)
+    if not key:
+        raise err(503, "ERR_LLM_NOT_CONFIGURED", "GEMINI_API_KEY is not configured on server or request header.")
+    model = (req.model or "").strip() or gemini_default_model()
+    try:
+        raw, usage = await call_gemini_json(
+            api_key=key,
+            model=model,
+            system_prompt=DIRECT_SYSTEM_PROMPT,
+            user_prompt=build_direct_user_prompt(req),
+            response_schema=DIRECT_RESPONSE_SCHEMA,
+        )
+    except httpx.TimeoutException:
+        raise err(504, "ERR_LLM_TIMEOUT", "Gemini director timed out.")
+    except httpx.HTTPStatusError as e:
+        status = 401 if e.response.status_code in (401, 403) else 502
+        raise err(status, "ERR_LLM_UPSTREAM", f"Gemini returned HTTP {e.response.status_code}.")
+    except (ValueError, json.JSONDecodeError) as e:
+        raise err(502, "ERR_LLM_BAD_OUTPUT", f"Invalid Gemini JSON output: {e}")
+    except httpx.HTTPError as e:
+        raise err(502, "ERR_LLM_UPSTREAM", f"Gemini unreachable: {type(e).__name__}")
+
+    normalized = normalize_directed_result(req, raw)
+    return {
+        "segments": normalized["segments"],
+        "newCharacters": normalized["newCharacters"],
+        "model": model,
+        "usage": usage,
+    }
+
+
+@app.post("/api/v1/llm/cast")
+async def llm_cast(
+    req: CastRequest,
+    x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+):
+    key = gemini_api_key(x_gemini_api_key)
+    if not key:
+        raise err(503, "ERR_LLM_NOT_CONFIGURED", "GEMINI_API_KEY is not configured on server or request header.")
+    model = (req.model or "").strip() or gemini_default_model()
+    user_prompt = (
+        f"請從以下書籍前段內容中提取最多 {req.max_characters} 位主要角色（不含旁白）：\n\n"
+        f"{req.sample_text}"
+    )
+    try:
+        raw, usage = await call_gemini_json(
+            api_key=key,
+            model=model,
+            system_prompt=CAST_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_schema=CAST_RESPONSE_SCHEMA,
+            timeout=25.0,
+        )
+    except httpx.TimeoutException:
+        raise err(504, "ERR_LLM_TIMEOUT", "Gemini casting timed out.")
+    except httpx.HTTPStatusError as e:
+        status = 401 if e.response.status_code in (401, 403) else 502
+        raise err(status, "ERR_LLM_UPSTREAM", f"Gemini returned HTTP {e.response.status_code}.")
+    except (ValueError, json.JSONDecodeError) as e:
+        raise err(502, "ERR_LLM_BAD_OUTPUT", f"Invalid Gemini JSON output: {e}")
+    except httpx.HTTPError as e:
+        raise err(502, "ERR_LLM_UPSTREAM", f"Gemini unreachable: {type(e).__name__}")
+
+    return {
+        "characters": normalize_cast_result(raw, max_characters=req.max_characters),
+        "model": model,
+        "usage": usage,
+    }

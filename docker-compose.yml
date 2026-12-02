@@ -1,16 +1,26 @@
-version: '3.8'
-
 services:
   acsm-service:
     build:
       context: ./backend
+    restart: unless-stopped
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - adobe-config:/root/.config/adept
       - ./backend:/app # 開發時同步程式碼
     environment:
       - PYTHONUNBUFFERED=1
+      # 公開 SaaS 模式可設 false 關閉伺服器端 ACSM DRM 解密
+      - ENABLE_ACSM=${ENABLE_ACSM:-true}
+      # Gemini 多角色導演（選填；前端亦支援 BYOK）
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_DEFAULT_MODEL=${GEMINI_DEFAULT_MODEL:-gemini-2.5-flash-lite}
       # 雲端 TTS 代理（選填）— 在 shell 或 .env 檔設定
       - TTS_PROVIDER=${TTS_PROVIDER:-edge}
       - TTS_UPSTREAM_URL=${TTS_UPSTREAM_URL:-}
