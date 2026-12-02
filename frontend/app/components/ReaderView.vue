@@ -3,6 +3,11 @@
     class="reader-text mx-auto px-6 py-10 pb-40"
     :style="{ maxWidth: widths[store.settings.pageWidth], fontSize: store.settings.fontSize + 'px', lineHeight: store.settings.lineHeight, fontFamily }"
   >
+    <div v-if="store.activeSpeakerName && store.playbackStatus === 'PLAYING'" class="sticky top-14 z-10 mb-4 flex justify-center pointer-events-none">
+      <span class="rounded-full px-3 py-1 text-xs font-medium shadow-sm" style="background: var(--surface); border: 1px solid var(--border)">
+        🎙 {{ store.activeSpeakerName }}<template v-if="emotionLabel"> · {{ emotionLabel }}</template>
+      </span>
+    </div>
     <h2 class="mb-8 text-center text-2xl font-bold leading-snug">{{ store.chapter?.title }}</h2>
     <p v-for="(para, pi) in paragraphs" :key="pi" class="para">
       <template v-for="x in para" :key="x.s.id">
@@ -24,6 +29,17 @@ import { useReaderStore } from '../stores/reader'
 
 const emit = defineEmits<{ seek: [index: number] }>()
 const store = useReaderStore()
+
+const EMOTION_LABELS: Record<string, string> = {
+  sad: '低沉',
+  angry: '激昂',
+  excited: '興奮',
+  whisper: '低語',
+  nervous: '緊張',
+  sarcastic: '諷刺',
+  tender: '溫柔'
+}
+const emotionLabel = computed(() => (store.activeEmotion ? EMOTION_LABELS[store.activeEmotion] ?? '' : ''))
 
 const paragraphs = computed(() => {
   const out: { s: SentenceItem, i: number }[][] = []

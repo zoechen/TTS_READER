@@ -4,7 +4,7 @@
     <!-- Library / empty state -->
     <main v-if="!store.chapters.length" class="mx-auto max-w-2xl p-8">
       <h1 class="mb-2 text-3xl font-bold">Web Audio Reader</h1>
-      <p class="mb-6 opacity-70">拖入或選擇 .acsm / .epub / .txt / .md 檔案開始朗讀</p>
+      <p class="mb-6 opacity-70">拖入或選擇 .acsm / .epub / .pdf / .txt / .md 檔案，一鍵升級多角色有聲書</p>
       <label class="flex h-40 cursor-pointer items-center justify-center rounded-xl border-2 border-dashed">
         <input type="file" class="hidden" accept=".acsm,.epub,.pdf,.txt,.md" @change="onPick">
         <span>{{ lib.status.value || '點擊或拖放檔案到此' }}</span>
@@ -47,8 +47,17 @@
         <div class="fixed inset-0 z-10" @click="showSettings = false" />
         <SettingsPanel :voices="reader.voices.value" @tts="reader.refresh" />
       </template>
+
+      <template v-if="showCast">
+        <div class="fixed inset-0 z-10" @click="showCast = false" />
+        <CharacterCastPanel
+          @tts="reader.refresh"
+          @preview="p => reader.previewVoice(p.text, p.voiceId, p.pitchPct, p.rateMul)"
+        />
+      </template>
+
       <footer class="ui-bar fixed inset-x-0 bottom-0 z-20 border-t">
-        <div class="mx-auto flex max-w-md items-center justify-center gap-2 p-2">
+        <div class="mx-auto flex max-w-md items-center justify-center gap-1.5 p-2">
           <button class="ui-btn" aria-label="上一章" :disabled="store.chapterIndex === 0" @click="jumpChapter(store.chapterIndex - 1)">⏮︎</button>
           <button class="ui-btn text-lg" aria-label="上一句" @click="reader.prev()">◀</button>
           <button class="play-btn" :aria-label="store.playbackStatus === 'PLAYING' ? '暫停' : '播放'" @click="reader.toggle()">
@@ -56,9 +65,23 @@
           </button>
           <button class="ui-btn text-lg" aria-label="下一句" @click="reader.next()">▶</button>
           <button class="ui-btn" aria-label="下一章" :disabled="store.chapterIndex >= store.chapters.length - 1" @click="jumpChapter(store.chapterIndex + 1)">⏭︎</button>
-          <button class="ui-btn ml-2" :class="{ 'ui-btn-on': showSettings }" aria-label="設定" @click="showSettings = !showSettings">Aa</button>
+          <button
+            class="ui-btn ml-1"
+            :class="{ 'ui-btn-on': showCast || store.settings.multiRoleEnabled }"
+            aria-label="角色選角"
+            title="多角色選角工作台"
+            @click="toggleCast"
+          >
+            🎭
+          </button>
+          <button class="ui-btn" :class="{ 'ui-btn-on': showSettings }" aria-label="設定" @click="toggleSettings">Aa</button>
         </div>
       </footer>
+
+      <p v-if="reader.fallbackNotice.value"
+         class="fixed top-14 inset-x-0 z-30 bg-amber-600/95 p-1.5 text-center text-xs text-white">
+        {{ reader.fallbackNotice.value }}
+      </p>
       <p v-if="reader.lastError.value || (!reader.supported && store.settings.ttsEngine === 'webspeech')"
          class="fixed top-16 inset-x-0 z-30 bg-red-600 p-2 text-center text-sm text-white">
         {{ reader.lastError.value || '此瀏覽器不支援 Web Speech API，請改用雲端 TTS' }}
@@ -78,6 +101,16 @@ const store = useReaderStore()
 const reader = useSpeechReader()
 const lib = useLibrary()
 const showSettings = ref(false)
+const showCast = ref(false)
+
+function toggleSettings() {
+  showSettings.value = !showSettings.value
+  if (showSettings.value) showCast.value = false
+}
+function toggleCast() {
+  showCast.value = !showCast.value
+  if (showCast.value) showSettings.value = false
+}
 
 function onPick(e: Event) {
   const f = (e.target as HTMLInputElement).files?.[0]
@@ -88,21 +121,33 @@ function onDrop(e: DragEvent) {
   if (f) lib.importFile(f)
 }
 function jumpChapter(i: number) {
-  // 手動切換章節會停止目前的語音；使用者按播放才開始朗讀新章節
   reader.stop()
   store.setPosition(i, 0)
 }
 async function closeBook() {
   reader.stop()
   await lib.saveProgress()
+  showSettings.value = false
+  showCast.value = false
   store.chapters = []
   store.currentBookId = null
+  store.setCharacters([])
 }
 
 onMounted(() => {
   store.loadSettings()
   lib.refresh()
-  useDeviceControls({ play: reader.play, pause: reader.pause, next: reader.next, prev: reader.prev })
+  useDeviceControls({
+    play: reader.play,
+    pause: reader.pause,
+    stop: reader.stop,
+    next: reader.next,
+    prev: reader.prev
+  })
+  // PWA Service Worker 註冊（離線殼層快取）
+  if (import.meta.client && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {})
+  }
 })
 
 watch(() => store.settings, () => store.saveSettings(), { deep: true })
