@@ -145,7 +145,14 @@ export class CloudEngine implements TTSEngine {
           headers: built.headers,
           body: built.body
         })
-        if (!res.ok) throw new Error(`TTS HTTP ${res.status}`)
+        if (!res.ok) {
+          let detail = ''
+          try {
+            const j: any = await res.json()
+            detail = j?.error?.message || j?.detail?.message || (typeof j?.detail === 'string' ? j.detail : '')
+          } catch { /* non-JSON body */ }
+          throw new Error(detail ? `TTS HTTP ${res.status}: ${String(detail).slice(0, 140)}` : `TTS HTTP ${res.status}`)
+        }
         const b = await res.blob()
         if (!b.size) throw new Error('TTS returned empty audio')
         return b

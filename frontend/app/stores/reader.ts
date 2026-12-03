@@ -27,7 +27,7 @@ export const defaultSettings = (): ReaderSettings => ({
   llm: {
     useProxy: true,
     apiKey: '',
-    model: 'gemini-2.5-flash-lite',
+    model: 'gemini-3.5-flash-lite',
     timeoutMs: 1500
   },
   ttsRate: 1.0,
@@ -85,6 +85,8 @@ export const useReaderStore = defineStore('reader', {
           const hasCustomEndpoint = cloudSaved.useProxy === false && Boolean(String(cloudSaved.endpoint ?? '').trim())
           const inferredProvider: CloudProviderPreset =
             cloudSaved.provider || (hasCustomEndpoint ? 'custom' : 'proxy')
+          const llmSaved = { ...d.llm, ...(saved.llm ?? {}) }
+          if (llmSaved.model === 'gemini-2.5-flash-lite') llmSaved.model = 'gemini-3.5-flash-lite'
           this.settings = {
             ...d,
             ...saved,
@@ -94,7 +96,7 @@ export const useReaderStore = defineStore('reader', {
               provider: inferredProvider,
               useProxy: inferredProvider === 'proxy'
             },
-            llm: { ...d.llm, ...(saved.llm ?? {}) },
+            llm: llmSaved,
             voiceMap: { ...d.voiceMap, ...(saved.voiceMap ?? {}) }
           }
         }

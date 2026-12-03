@@ -108,8 +108,9 @@
         <div class="grid grid-cols-2 gap-2">
           <label class="block">模型
             <select v-model="s.llm.model" class="mt-0.5 w-full rounded border p-1">
-              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite（最省）</option>
-              <option value="gemini-2.5-flash">gemini-2.5-flash（高精準）</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（預設最省）</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash（高精準）</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
             </select>
           </label>
           <label class="block">超時降級 {{ s.llm.timeoutMs }}ms
@@ -232,9 +233,23 @@ async function checkBackend() {
   }
 }
 
+const PROVIDER_DEFAULT_VOICES = {
+  proxy: { female: 'zh-TW-HsiaoChenNeural', male: 'zh-CN-YunxiNeural' },
+  azure: { female: 'zh-TW-HsiaoChenNeural', male: 'zh-CN-YunxiNeural' },
+  openai: { female: 'nova', male: 'onyx' },
+  elevenlabs: { female: 'EXAVITQu4vr4xnSDxMaL', male: 'TxGEqnHWrfWFTfGW9XjX' },
+  custom: { female: '', male: '' }
+} as const
+
 function onProviderChange() {
-  s.value.cloud.useProxy = s.value.cloud.provider === 'proxy'
-  if (s.value.cloud.provider === 'proxy') checkBackend()
+  const p = s.value.cloud.provider
+  s.value.cloud.useProxy = p === 'proxy'
+  // 切換服務商時自動重設為對應合法聲線，避免把 Edge 語音名稱送給 OpenAI/ElevenLabs 導致 HTTP 400
+  const defaults = PROVIDER_DEFAULT_VOICES[p]
+  s.value.cloud.voice = ''
+  s.value.cloud.voiceFemale = defaults.female
+  s.value.cloud.voiceMale = defaults.male
+  if (p === 'proxy') checkBackend()
   emit('tts')
 }
 

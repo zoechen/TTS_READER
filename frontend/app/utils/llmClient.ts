@@ -200,7 +200,7 @@ export async function directParagraphWithGemini(params: {
   fetchImpl?: typeof fetch
 }): Promise<DirectParagraphResult> {
   const fetchImpl = params.fetchImpl ?? fetch
-  const model = params.llm.model?.trim() || 'gemini-2.5-flash-lite'
+  const model = params.llm.model?.trim() || 'gemini-3.5-flash-lite'
   const timeoutMs = Math.max(500, params.llm.timeoutMs || 1500)
   const charSummaries = params.characters.map(c => ({
     id: c.id,
@@ -289,7 +289,7 @@ export async function castBookWithGemini(params: {
   fetchImpl?: typeof fetch
 }): Promise<CastBookResult> {
   const fetchImpl = params.fetchImpl ?? fetch
-  const model = params.llm.model?.trim() || 'gemini-2.5-flash-lite'
+  const model = params.llm.model?.trim() || 'gemini-3.5-flash-lite'
   const sampleText = params.sampleText.slice(0, 10000)
   const maxCharacters = params.maxCharacters ?? 8
 

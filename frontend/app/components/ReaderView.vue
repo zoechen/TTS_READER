@@ -1,9 +1,15 @@
 <template>
   <article
-    class="reader-text mx-auto px-6 py-10 pb-40"
+    class="reader-text mx-auto px-6 pb-40 transition-[padding] duration-200"
+    :class="headerVisible ? 'pt-20' : 'pt-10'"
     :style="{ maxWidth: widths[store.settings.pageWidth], fontSize: store.settings.fontSize + 'px', lineHeight: store.settings.lineHeight, fontFamily }"
+    @click="onArticleClick"
   >
-    <div v-if="store.activeSpeakerName && store.playbackStatus === 'PLAYING'" class="sticky top-14 z-10 mb-4 flex justify-center pointer-events-none">
+    <div
+      v-if="store.activeSpeakerName && store.playbackStatus === 'PLAYING'"
+      class="sticky z-10 mb-4 flex justify-center pointer-events-none transition-[top] duration-200"
+      :class="headerVisible ? 'top-16' : 'top-3'"
+    >
       <span class="rounded-full px-3 py-1 text-xs font-medium shadow-sm" style="background: var(--surface); border: 1px solid var(--border)">
         🎙 {{ store.activeSpeakerName }}<template v-if="emotionLabel"> · {{ emotionLabel }}</template>
       </span>
@@ -15,7 +21,7 @@
           :id="x.s.id"
           class="sentence"
           :class="{ 'reading-active-sentence': x.i === store.sentenceIndex }"
-          @click="emit('seek', x.i)"
+          @click.stop="emit('seek', x.i)"
         >{{ x.s.text }}</span>{{ ' ' }}
       </template>
     </p>
@@ -27,8 +33,15 @@ import { computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import type { SentenceItem } from '../types/reader'
 import { useReaderStore } from '../stores/reader'
 
-const emit = defineEmits<{ seek: [index: number] }>()
+withDefaults(defineProps<{ headerVisible?: boolean }>(), { headerVisible: true })
+const emit = defineEmits<{ seek: [index: number]; toggleChrome: [] }>()
 const store = useReaderStore()
+
+function onArticleClick() {
+  // 若使用者正在反白選取文字，不觸發收合/展開
+  if (window.getSelection()?.toString().trim()) return
+  emit('toggleChrome')
+}
 
 const EMOTION_LABELS: Record<string, string> = {
   sad: '低沉',

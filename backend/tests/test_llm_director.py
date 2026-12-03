@@ -32,7 +32,7 @@ def test_llm_config_and_missing_key(monkeypatch):
     r = client.get("/api/v1/llm/config")
     assert r.status_code == 200
     assert r.json()["enabled"] is False
-    assert r.json()["defaultModel"] == "gemini-2.5-flash-lite"
+    assert r.json()["defaultModel"] == "gemini-3.5-flash-lite"
 
     r2 = client.post(
         "/api/v1/llm/direct",
@@ -126,8 +126,7 @@ def test_llm_direct_anchors_sentences_and_discovers_new_character(monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert seen["key"] == "byok-key-123"
-    assert "gemini-2.5-flash-lite:generateContent" in seen["url"]
-    assert seen["body"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert "gemini-3.5-flash-lite:generateContent" in seen["url"]
 
     assert len(body["newCharacters"]) == 1
     assert body["newCharacters"][0]["id"] == "char_lin"

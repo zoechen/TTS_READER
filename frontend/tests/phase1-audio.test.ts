@@ -146,19 +146,45 @@ describe('ttsProviders (OpenAI / Azure SSML / ElevenLabs BYOK)', () => {
     expect(parsed.instructions).toContain('whisper')
   })
 
-  it('builds Azure SSML with express-as emotion style', () => {
-    const ssml = buildAzureSsml({
+  it('builds Azure SSML with express-as only for supported voices and sanitizes mismatched OpenAI voices', () => {
+    const ssmlCn = buildAzureSsml({
       text: '你好 & 再見',
-      voice: 'zh-TW-HsiaoChenNeural',
+      voice: 'zh-CN-XiaoxiaoNeural',
       rate: 1.2,
       pitchPct: -6,
       emotion: 'sad',
       intensity: 2
     })
-    expect(ssml).toContain('xml:lang="zh-TW"')
-    expect(ssml).toContain('<mstts:express-as style="sad"')
-    expect(ssml).toContain('rate="+20%" pitch="-6%"')
-    expect(ssml).toContain('你好 &amp; 再見')
+    expect(ssmlCn).toContain('xml:lang="zh-CN"')
+    expect(ssmlCn).toContain('<mstts:express-as style="sad"')
+    expect(ssmlCn).toContain('rate="+20%" pitch="-6%"')
+    expect(ssmlCn).toContain('你好 &amp; 再見')
+
+    // zh-TW voices do not support mstts:express-as (would trigger Azure HTTP 400)
+    const ssmlTw = buildAzureSsml({
+      text: '台灣語音',
+      voice: 'zh-TW-HsiaoChenNeural',
+      rate: 1.0,
+      pitchPct: 0,
+      emotion: 'sad',
+      intensity: 2
+    })
+    expect(ssmlTw).not.toContain('mstts:express-as')
+
+    // Edge voice name sent to OpenAI must auto-fallback to valid OpenAI voice ("nova") instead of HTTP 400
+    const req = buildTtsRequest(
+      {
+        provider: 'openai',
+        endpoint: '',
+        apiKey: 'sk-test',
+        bodyTemplate: '',
+        extraHeaders: '',
+        openaiModel: 'gpt-4o-mini-tts'
+      },
+      { text: '測試', voice: 'zh-TW-HsiaoChenNeural', rate: 1.0, pitchPct: 0 },
+      false
+    )
+    expect(JSON.parse(req.body).voice).toBe('nova')
   })
 
   it('builds ElevenLabs request with xi-api-key and voice_settings', () => {

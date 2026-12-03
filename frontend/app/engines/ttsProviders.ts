@@ -144,6 +144,41 @@ function formatAzurePitch(pitchPct: number): string {
   return `${pct >= 0 ? '+' : ''}${pct}%`
 }
 
+const OPENAI_VALID_VOICES = new Set([
+  'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable',
+  'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'
+])
+
+/** 支援 Azure <mstts:express-as style="..."> 的常用神經語音 */
+const AZURE_EXPRESSIVE_VOICES = new Set([
+  'zh-CN-XiaoxiaoNeural', 'zh-CN-XiaoyiNeural', 'zh-CN-YunxiNeural',
+  'zh-CN-YunjianNeural', 'zh-CN-YunyangNeural', 'zh-CN-YunxiaNeural',
+  'en-US-AriaNeural', 'en-US-JennyNeural', 'en-US-GuyNeural', 'en-US-DavisNeural'
+])
+
+const EDGE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$/
+
+export function sanitizeVoiceForProvider(provider: CloudProviderPreset, voice: string): string {
+  const v = (voice || '').trim()
+  if (provider === 'openai') {
+    return OPENAI_VALID_VOICES.has(v.toLowerCase()) ? v.toLowerCase() : 'nova'
+  }
+  if (provider === 'azure') {
+    return EDGE_VOICE_RE.test(v) ? v : 'zh-TW-HsiaoChenNeural'
+  }
+  if (provider === 'elevenlabs') {
+    if (!v || v.includes('-') || OPENAI_VALID_VOICES.has(v.toLowerCase())) {
+      return 'EXAVITQu4vr4xnSDxMaL'
+    }
+    return v
+  }
+  if (provider === 'proxy') {
+    if (!v) return ''
+    return EDGE_VOICE_RE.test(v) ? v : 'zh-TW-HsiaoChenNeural'
+  }
+  return v
+}
+
 export function buildAzureSsml(params: {
   text: string
   voice: string
@@ -152,13 +187,14 @@ export function buildAzureSsml(params: {
   emotion?: EmotionType
   intensity?: number
 }): string {
-  const voice = params.voice || 'zh-TW-HsiaoChenNeural'
+  const voice = sanitizeVoiceForProvider('azure', params.voice)
   const langMatch = voice.match(/^([a-z]{2}-[A-Z]{2})/)
   const lang = langMatch ? langMatch[1] : 'zh-TW'
   const emo = emotionToParams(params.emotion, params.intensity)
   const escaped = escapeXml(params.text)
   const prosody = `<prosody rate="${formatAzureRate(params.rate)}" pitch="${formatAzurePitch(params.pitchPct)}">${escaped}</prosody>`
-  const inner = emo.azureStyle
+  // 僅對支援 mstts:express-as 的語音包入情緒標籤（如 zh-TW-* 不支援 style，包入會觸發 Azure HTTP 400）
+  const inner = emo.azureStyle && AZURE_EXPRESSIVE_VOICES.has(voice)
     ? `<mstts:express-as style="${emo.azureStyle}" styledegree="${emo.azureDegree ?? 1}">${prosody}</mstts:express-as>`
     : prosody
   return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${lang}"><voice name="${voice}">${inner}</voice></speak>`
@@ -180,6 +216,7 @@ export function buildTtsRequest(
   proxyServerProsody: boolean
 ): BuiltTtsRequest {
   const extraHeaders = cfg.extraHeaders?.trim() ? JSON.parse(cfg.extraHeaders) : {}
+  const safeVoice = sanitizeVoiceForProvider(cfg.provider, input.voice)
 
   if (cfg.provider === 'openai') {
     const model = cfg.openaiModel?.trim() || 'gpt-4o-mini-tts'
@@ -187,7 +224,7 @@ export function buildTtsRequest(
     const payload: Record<string, unknown> = {
       model,
       input: input.text,
-      voice: input.voice || 'nova',
+      voice: safeVoice,
       speed: Math.min(Math.max(input.rate, 0.25), 4.0),
       response_format: 'mp3'
     }
@@ -217,13 +254,13 @@ export function buildTtsRequest(
         ...(cfg.apiKey ? { 'Ocp-Apim-Subscription-Key': cfg.apiKey } : {}),
         ...extraHeaders
       },
-      body: buildAzureSsml(input),
+      body: buildAzureSsml({ ...input, voice: safeVoice }),
       serverProsody: true
     }
   }
 
   if (cfg.provider === 'elevenlabs') {
-    const voiceId = input.voice || 'EXAVITQu4vr4xnSDxMaL' // Sarah default
+    const voiceId = safeVoice
     const base = (cfg.endpoint?.trim() || 'https://api.elevenlabs.io/v1/text-to-speech').replace(/\/$/, '')
     const url = base.includes('{voice}')
       ? base.replace('{voice}', encodeURIComponent(voiceId))
@@ -260,7 +297,7 @@ export function buildTtsRequest(
     headers,
     body: renderBody(cfg.bodyTemplate, {
       text: input.text,
-      voice: input.voice,
+      voice: safeVoice,
       rate: input.rate,
       pitch: input.pitchPct
     }),

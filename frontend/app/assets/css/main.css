@@ -27,7 +27,11 @@ body { background: var(--bg, #fff); }
 .reading-active-sentence, .reading-active-sentence:hover { background: var(--hl); color: var(--hl-fg); }
 
 /* Chrome */
-.ui-bar { background: var(--bar); color: var(--fg); border-color: var(--border); backdrop-filter: blur(10px); }
+.ui-bar { background: var(--bar); color: var(--fg); border-color: var(--border); backdrop-filter: blur(10px); transition: transform .24s cubic-bezier(.4, 0, .2, 1), opacity .2s ease; }
+.ui-bar-top-hidden { transform: translateY(-100%); opacity: 0; pointer-events: none; }
+.ui-bar-bottom-hidden { transform: translateY(100%); opacity: 0; pointer-events: none; }
+.chrome-tab { background: var(--bar); color: var(--muted); border: 1px solid var(--border); backdrop-filter: blur(8px); opacity: .72; transition: opacity .15s, background-color .15s, transform .2s; }
+.chrome-tab:hover { opacity: 1; color: var(--fg); background: var(--surface); }
 .ui-btn { min-width: 2.5rem; min-height: 2.5rem; padding: 0 .6rem; border-radius: .5rem; font-size: .9rem; color: var(--fg); transition: background-color .15s; }
 .ui-btn:hover:not(:disabled) { background: var(--hover); }
 .ui-btn:disabled { opacity: .35; }
